@@ -83,35 +83,44 @@ async function register() {
 
 // ---------- Versions ----------
 
+async function gh(path) {
+  const headers = { Accept: "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28" };
+  const token = get("algosafe-jeton");
+  if (token) headers.Authorization = "Bearer " + token; // plus de requêtes permises par heure
+  const r = await fetch(API + path, { headers, cache: "no-store" });
+  if (!r.ok) throw new Error("GitHub a répondu " + r.status + " pour " + path);
+  return r.json();
+}
+
 async function loadReleases() {
   const box = $("releases");
   try {
-    const r = await fetch(API + "/releases?per_page=8", { headers: { Accept: "application/vnd.github+json" } });
-    if (!r.ok) throw new Error("GitHub a répondu " + r.status);
-    const list = await r.json();
+    const list = await gh("/releases?per_page=8");
     box.textContent = "";
-    for (const rel of list) {
+    list.forEach((rel, i) => {
       const signed = (rel.assets || []).some((a) => a.name === "signature-editeur.json");
       const marker = MARKER.exec(rel.body || "");
       const b = el("button", rel.tag_name + (signed ? " — signée" : marker ? " — à signer" : " — manifeste absent"), "release" + (signed ? " done" : ""));
       b.disabled = !marker;
-      b.onclick = () => select(rel.tag_name, marker[1], signed);
+      b.onclick = () => select(rel, list.slice(i + 1).find((x) => !x.draft) || null, marker[1], signed);
       box.append(b);
-    }
+    });
     if (!list.length) box.append(el("p", "Aucune version publiée.", "muted"));
   } catch (e) {
     box.textContent = "Impossible de lire les versions : " + e.message;
   }
 }
 
-function select(tag, base64, signed) {
+async function select(rel, previous, base64, signed) {
+  const tag = rel.tag_name;
   const raw = fromB64(base64);
   let manifest;
   try { manifest = JSON.parse(new TextDecoder().decode(raw)); } catch (e) { return alertBox("Manifeste illisible dans les notes de " + tag + "."); }
   if ("v" + manifest.version !== tag || manifest.product !== "algosafe" || manifest.format !== 1)
     return alertBox("Le manifeste ne correspond pas à " + tag + " : ne signez pas.");
-  current = { tag, raw, manifest };
+  current = null;
   signature = null;
+  $("btn-sign").disabled = true;
   $("result").hidden = true;
   $("d-title").textContent = "Algosafe " + manifest.version;
   $("d-state").textContent = (signed ? "Déjà signée (une nouvelle signature remplacera l'ancienne). " : "") + "Produite par la CI le " + new Date(manifest.timestamp).toLocaleString("fr-FR") + ".";
@@ -120,12 +129,87 @@ function select(tag, base64, signed) {
   for (const f of manifest.files) {
     const tr = el("tr");
     let sha;
-    try { sha = hex(fromB64(f.sha256)).slice(0, 16) + "…"; } catch (e) { sha = "illisible"; }
+    try { sha = hex(fromB64(f.sha256)).match(/.{8}/g).join(" "); } catch (e) { sha = "illisible"; }
     tr.append(el("td", f.name), el("td", (f.size / 1048576).toFixed(1) + " Mo"), el("td", sha, "mono"));
     body.append(tr);
   }
+  $("d-checks").replaceChildren(el("li", "Vérification de l'origine de la version…", "muted"));
+  $("d-commits").replaceChildren();
   $("detail").hidden = false;
   $("detail").scrollIntoView({ behavior: "smooth" });
+
+  let checks;
+  try { checks = await provenance(rel, raw, manifest); }
+  catch (e) { checks = [{ ok: false, text: "Vérification impossible : " + e.message }]; }
+  const list = $("d-checks");
+  list.replaceChildren();
+  for (const c of checks) list.append(el("li", (c.ok ? "✓ " : "✗ ") + c.text, c.ok ? "ok" : "bad"));
+  const allOk = checks.every((c) => c.ok);
+  if (allOk) current = { tag, raw, manifest };
+  else list.append(el("li", "Ne signez pas : une vérification a échoué. Relancez la publication depuis main, ou demandez de l'aide.", "warn"));
+  $("btn-sign").disabled = !allOk;
+  await showCommits(previous, tag, checks.commit);
+}
+
+/**
+ * Preuves que le manifeste des notes est bien celui que la CI a produit depuis main, avant de le signer :
+ * mêmes octets que le manifeste.json joint par la CI, mêmes empreintes que les exécutables joints (empreintes
+ * calculées par GitHub), étiquette pointant sur un commit signé de main, CI de l'étiquette réussie et fichiers
+ * joints pendant cette exécution. Les notes et les fichiers joints ne sont lisibles que par l'API (pas de CORS).
+ */
+async function provenance(rel, raw, manifest) {
+  const checks = [];
+  const add = (ok, text) => { checks.push({ ok: !!ok, text }); return ok; };
+  const BOT = "github-actions[bot]";
+  const assets = rel.assets || [];
+  const digestOf = (a) => (a && /^sha256:[0-9a-f]{64}$/.test(a.digest || "") ? a.digest.slice(7) : null);
+
+  const m = assets.find((a) => a.name === "manifeste.json");
+  add(m && m.uploader?.login === BOT && digestOf(m) === hex(await sha256(raw)),
+    "Le manifeste affiché est octet pour octet le manifeste.json joint par la CI.");
+  for (const f of manifest.files) {
+    const a = assets.find((x) => x.name === f.name);
+    let expected = null;
+    try { expected = hex(fromB64(f.sha256)); } catch (e) {}
+    add(a && a.uploader?.login === BOT && a.size === f.size && expected && digestOf(a) === expected,
+      f.name + " : fichier joint par la CI, même taille et même empreinte SHA-256 (calculée par GitHub).");
+  }
+
+  const ref = await gh("/git/ref/tags/" + encodeURIComponent(rel.tag_name));
+  let sha = ref.object.sha;
+  if (ref.object.type === "tag") sha = (await gh("/git/tags/" + sha)).object.sha;
+  checks.commit = sha;
+  const cmp = await gh("/compare/main..." + sha);
+  add(cmp.status === "identical" || cmp.status === "behind", "L'étiquette " + rel.tag_name + " désigne un commit de main (" + sha.slice(0, 12) + ").");
+  const commit = await gh("/commits/" + sha);
+  add(commit.commit?.verification?.verified === true, "Ce commit porte une signature reconnue par GitHub.");
+
+  const runs = await gh("/actions/workflows/ci.yml/runs?event=push&head_sha=" + sha + "&per_page=20");
+  const run = (runs.workflow_runs || []).find((r) => r.head_branch === rel.tag_name && r.path === ".github/workflows/ci.yml" && r.conclusion === "success");
+  const inRun = (a) => run && a && new Date(a.updated_at) >= new Date(run.created_at) && new Date(a.updated_at) <= new Date(new Date(run.updated_at).getTime() + 60000);
+  add(run && [m, ...manifest.files.map((f) => assets.find((x) => x.name === f.name))].every(inRun),
+    "Les fichiers ont été joints pendant l'exécution réussie de la CI sur l'étiquette" + (run ? " (exécution " + run.id + ")." : "."));
+  return checks;
+}
+
+/** Ce qui entre dans la version : la liste des commits depuis la version précédente. */
+async function showCommits(previous, tag, sha) {
+  const box = $("d-commits");
+  if (!previous) { box.append(el("p", "Première version : pas de version précédente à comparer.", "muted small")); return; }
+  try {
+    const cmp = await gh("/compare/" + encodeURIComponent(previous.tag_name) + "..." + (sha || encodeURIComponent(tag)));
+    box.append(el("p", cmp.total_commits + " commit(s) depuis " + previous.tag_name + " :", "small"));
+    const ul = el("ul", null, "small");
+    for (const c of (cmp.commits || []).slice(-30).reverse())
+      ul.append(el("li", c.sha.slice(0, 7) + " " + c.commit.message.split("\n")[0] + (c.commit.verification?.verified ? "" : " (non signé)")));
+    box.append(ul);
+    const a = el("a", "Voir toutes les modifications sur GitHub");
+    a.href = "https://github.com/" + REPO + "/compare/" + encodeURIComponent(previous.tag_name) + "..." + encodeURIComponent(tag);
+    a.rel = "noreferrer";
+    box.append(a);
+  } catch (e) {
+    box.append(el("p", "Liste des modifications illisible : " + e.message, "muted small"));
+  }
 }
 
 async function sign() {
